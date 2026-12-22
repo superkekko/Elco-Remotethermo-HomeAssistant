@@ -1,12 +1,18 @@
-# Elco / Ariston NET remotethermo per Home Assistant
+<p align="center">
+  <img src="custom_components/ariston/brand/icon.png" alt="Icona Ariston NET" width="128" height="128">
+</p>
 
-[![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
+<h1 align="center">Elco / Ariston NET remotethermo per Home Assistant</h1>
 
-[🇬🇧 English](README.md) | 🇮🇹 Italiano
+<p align="center">
+  <a href="https://github.com/hacs/integration"><img src="https://img.shields.io/badge/HACS-Custom-orange.svg" alt="HACS Custom"></a>
+</p>
+
+<p align="center"><a href="README.md">🇬🇧 English</a> | 🇮🇹 Italiano</p>
 
 Integrazione Home Assistant per caldaie e pompe di calore **Ariston NET / remotethermo** (Ariston, Elco, ...), ottimizzata per i sistemi ibridi **Elco / Ariston Galevo**.
 
-È un fork di [fustom/ariston-remotethermo-home-assistant-v3](https://github.com/fustom/ariston-remotethermo-home-assistant-v3) (upstream 0.20.7), a sua volta ispirato all'[integrazione v2 di chomupashchuk](https://github.com/chomupashchuk/ariston-remotethermo-home-assistant-v2). Comunica con la vera API cloud di Ariston (non con il sito web), si configura dall'interfaccia e crea dispositivi ed entità. Tutte le entità upstream sono mantenute; le aggiunte sono elencate qui sotto.
+È un fork di [fustom/ariston-remotethermo-home-assistant-v3](https://github.com/fustom/ariston-remotethermo-home-assistant-v3) (sincronizzato con l'upstream 0.20.21), a sua volta ispirato all'[integrazione v2 di chomupashchuk](https://github.com/chomupashchuk/ariston-remotethermo-home-assistant-v2). Comunica con la vera API cloud di Ariston (non con il sito web), si configura dall'interfaccia e crea dispositivi ed entità. Tutte le entità upstream sono mantenute; le aggiunte sono elencate qui sotto.
 
 ## Cosa aggiunge questo fork
 
@@ -44,6 +50,10 @@ Vengono esposte solo le impostazioni a livello utente, mai i parametri installat
 - La libreria ariston usa il **resolver DNS di sistema**, evitando gli errori c-ares "Timeout while contacting DNS servers".
 - Gli errori del cloud (HTTP 500, timeout) rendono non disponibile il coordinator coinvolto e vengono ritentati, invece di generare traceback o bloccare le altre entità.
 
+## Requisiti
+
+Home Assistant **2026.10.4 o successivo** e un account Ariston NET con il dispositivo già registrato.
+
 ## Installazione
 
 ### HACS (repository personalizzato)
@@ -57,6 +67,25 @@ Vengono esposte solo le impostazioni a livello utente, mai i parametri installat
 Copia `custom_components/ariston` nella cartella `config/custom_components`, riavvia e aggiungi l'integrazione dall'interfaccia.
 
 > Se usi l'integrazione originale, rimuovila prima: entrambe usano il dominio `ariston`.
+
+## Opzioni
+
+*Impostazioni → Dispositivi e servizi → Ariston → ⚙️*
+
+| Opzione                  | Predefinito  | Scopo                                                                                          |
+| ------------------------ | ------------ | ---------------------------------------------------------------------------------------------- |
+| Zone Scan Interval       | 180 secondi  | Ogni quanto controllare lo stato di dispositivo e zone.                                        |
+| Energy Scan Interval     | 60 minuti    | Ogni quanto leggere i dati di consumo.                                                         |
+| Bus Errors Scan Interval | 600 secondi  | Ogni quanto controllare gli errori del bus.                                                    |
+| Fattore di conversione gas | `10.69`    | kWh per Smc, usato per mostrare il gas in m³ (**solo in questo fork**).                        |
+| Device rated power (W)   | Vuoto        | Potenza di targa, usata per stimare la potenza istantanea sugli scaldacqua supportati.         |
+
+## Azioni
+
+| Azione                    | Cosa fa                                                                                              |
+| ------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `ariston.create_vacation` | Programma una vacanza su un dispositivo Galevo o Nuos Split; lascia vuota la data di fine per annullarla. |
+| `ariston.set_item_by_id`  | Imposta una proprietà del dispositivo o del termostato su un sistema Galevo.                         |
 
 ## Compatibilità
 

@@ -29,7 +29,27 @@
           "scan_interval": "Zone Scan Interval (seconds)",
           "energy_scan_interval": "Energy Scan Interval (minutes)",
           "bus_errors_scan_interval": "Bus Errors Scan Interval (seconds)",
-          "gas_kwh_per_smc": "Gas conversion factor (kWh per Smc)"
+          "gas_kwh_per_smc": "Gas conversion factor (kWh per Smc)",
+          "rated_power_w": "Device rated power (W)"
+        },
+        "data_description": {
+          "rated_power_w": "Rated electrical power in Watts (from device label). Used to estimate instantaneous power consumption based on heating state. Leave empty for the instantaneous power sensor to report an unknown value."
+        }
+      }
+    }
+  },
+  "entity": {
+    "climate": {
+      "ariston_thermostat": {
+        "state_attributes": {
+          "preset_mode": {
+            "state": {
+              "protection": "Protection",
+              "automatic": "Automatic",
+              "reduced": "Reduced",
+              "comfort": "Comfort"
+            }
+          }
         }
       }
     }

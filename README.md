@@ -1,12 +1,18 @@
-# Elco / Ariston NET remotethermo for Home Assistant
+<p align="center">
+  <img src="custom_components/ariston/brand/icon.png" alt="Ariston NET icon" width="128" height="128">
+</p>
 
-[![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
+<h1 align="center">Elco / Ariston NET remotethermo for Home Assistant</h1>
 
-🇬🇧 English | [🇮🇹 Italiano](README.it.md)
+<p align="center">
+  <a href="https://github.com/hacs/integration"><img src="https://img.shields.io/badge/HACS-Custom-orange.svg" alt="HACS Custom"></a>
+</p>
+
+<p align="center">🇬🇧 English | <a href="README.it.md">🇮🇹 Italiano</a></p>
 
 Home Assistant integration for **Ariston NET / remotethermo** boilers and heat pumps (Ariston, Elco, ...), tuned for the **Elco / Ariston Galevo hybrid** systems.
 
-This is a fork of [fustom/ariston-remotethermo-home-assistant-v3](https://github.com/fustom/ariston-remotethermo-home-assistant-v3) (upstream 0.20.7), which in turn was inspired by [chomupashchuk's v2 integration](https://github.com/chomupashchuk/ariston-remotethermo-home-assistant-v2). It talks to the real Ariston cloud API (not the website), is set up from the UI, and creates devices and entities. All the upstream entities are kept; the additions are listed below.
+This is a fork of [fustom/ariston-remotethermo-home-assistant-v3](https://github.com/fustom/ariston-remotethermo-home-assistant-v3) (synced with upstream 0.20.21), which in turn was inspired by [chomupashchuk's v2 integration](https://github.com/chomupashchuk/ariston-remotethermo-home-assistant-v2). It talks to the real Ariston cloud API (not the website), is set up from the UI, and creates devices and entities. All the upstream entities are kept; the additions are listed below.
 
 ## What this fork adds
 
@@ -44,6 +50,10 @@ Only user-level settings are exposed, never installer parameters. Each entity ha
 - The ariston library uses the **system DNS resolver**, which avoids c-ares "Timeout while contacting DNS servers" errors.
 - Cloud errors (HTTP 500, timeouts) make the affected coordinator unavailable and are retried, instead of producing tracebacks or breaking the other entities.
 
+## Requirements
+
+Home Assistant **2026.10.4 or later**, and an Ariston NET account with your device already registered.
+
 ## Installation
 
 ### HACS (custom repository)
@@ -57,6 +67,25 @@ Only user-level settings are exposed, never installer parameters. Each entity ha
 Copy `custom_components/ariston` to your `config/custom_components` folder, restart and add the integration from the UI.
 
 > If you use the original integration, remove it first: both use the `ariston` domain.
+
+## Options
+
+*Settings → Devices & services → Ariston → ⚙️*
+
+| Option                   | Default      | Purpose                                                                                |
+| ------------------------ | ------------ | -------------------------------------------------------------------------------------- |
+| Zone Scan Interval       | 180 seconds  | How often to check device and zone status.                                             |
+| Energy Scan Interval     | 60 minutes   | How often to retrieve consumption data.                                                |
+| Bus Errors Scan Interval | 600 seconds  | How often to check for device bus errors.                                              |
+| Gas conversion factor    | `10.69`      | kWh per Smc, used to show gas in m³ (**fork only**).                                   |
+| Device rated power (W)   | Empty        | Label power, used to estimate instantaneous power on supported water heaters.          |
+
+## Actions
+
+| Action                   | What it does                                                                                       |
+| ------------------------ | -------------------------------------------------------------------------------------------------- |
+| `ariston.create_vacation` | Schedule a holiday on a Galevo or Nuos Split device; leave the end date empty to clear it.        |
+| `ariston.set_item_by_id`  | Set an Ariston device or thermostat property on a Galevo system.                                  |
 
 ## Compatibility
 

@@ -1,9 +1,12 @@
 """Tests for config-entry setup, services, and unload handling."""
 
+import asyncio
 from datetime import timedelta
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
 import pytest
 import voluptuous as vol
 
@@ -16,6 +19,7 @@ from ariston.const import (
     ConsumptionType,
     DeviceFeatures,
     DeviceProperties,
+    LuxPlantMode,
     LydosDeviceProperties,
     LydosPlantMode,
     PlantMode,
@@ -28,18 +32,29 @@ from ariston.const import (
     ZoneMode,
 )
 from ariston.galevo_device import AristonGalevoDevice
+from ariston.lydos_device import AristonLydosDevice
 from ariston.lydos_hybrid_device import AristonLydosHybridDevice
 from homeassistant.components.climate.const import ATTR_CURRENT_TEMPERATURE
+from homeassistant.components.sensor import (
+    ATTR_STATE_CLASS,
+    SensorDeviceClass,
+    SensorStateClass,
+)
 from homeassistant.const import (
+    ATTR_DEVICE_CLASS,
     ATTR_DEVICE_ID,
+    ATTR_TEMPERATURE,
+    ATTR_UNIT_OF_MEASUREMENT,
     CONF_DEVICE,
     CONF_PASSWORD,
     CONF_USERNAME,
     STATE_UNAVAILABLE,
+    UnitOfTemperature,
 )
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_system import METRIC_SYSTEM
 from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
@@ -56,6 +71,7 @@ from custom_components.ariston import (
 )
 from custom_components.ariston.const import (
     ARISTON_SENSOR_TYPES,
+    ARISTON_WATER_HEATER_TYPES,
     BUS_ERRORS_COORDINATOR,
     BUS_ERRORS_SCAN_INTERVAL,
     COORDINATOR,
@@ -66,6 +82,7 @@ from custom_components.ariston.const import (
     ENERGY_SCAN_INTERVAL,
 )
 from custom_components.ariston.sensor import AristonSensor
+from custom_components.ariston.water_heater import AristonWaterHeater
 
 
 def _entry(**options):
@@ -180,6 +197,28 @@ async def test_setup_creates_coordinators_and_unload_removes_entry_data(
     assert entry.unique_id not in hass.data[DOMAIN]
 
 
+async def test_setup_with_unreachable_cloud_is_not_ready(hass, monkeypatch):
+    client = MagicMock()
+    client.async_connect = AsyncMock(return_value=True)
+    client.async_hello = AsyncMock(side_effect=ConnectionException(500))
+    _mock_client(monkeypatch, client)
+    entry = _entry()
+    entry.add_to_hass(hass)
+    entry._async_set_state(hass, ConfigEntryState.SETUP_IN_PROGRESS, None)
+
+    # Not a 429: Home Assistant retries with its own backoff, without a traceback.
+    with pytest.raises(ConfigEntryNotReady, match="not reachable"):
+        await async_setup_entry(hass, entry)
+
+
+@pytest.mark.parametrize("error", [aiohttp.ClientError("dns"), TimeoutError()])
+async def test_network_errors_are_a_short_update_failure(coordinator, error):
+    coordinator.update_method = AsyncMock(side_effect=error)
+
+    with pytest.raises(UpdateFailed, match="Ariston cloud error"):
+        await coordinator._async_update_data()
+
+
 async def test_setup_continues_when_bus_errors_first_refresh_fails(
     hass, monkeypatch
 ):
@@ -223,6 +262,61 @@ async def test_setup_continues_when_bus_errors_first_refresh_fails(
     assert sensor.native_value == 1
 
 
+def _mock_lydos(hass, monkeypatch, *, whe_type=WheType.LydosHybrid, **options):
+    entry = _entry(**options)
+    if whe_type is WheType.LydosHybrid:
+        device_class = AristonLydosHybridDevice
+        mode = LydosPlantMode.GREEN
+    else:
+        device_class = AristonLydosDevice
+        mode = LuxPlantMode.MANUAL
+    api = MagicMock(spec=AristonAPI)
+    api.async_get_features_for_device.return_value = {}
+    api.async_get_velis_plant_settings.return_value = {}
+    api.async_get_velis_plant_data.return_value = {
+        LydosDeviceProperties.MODE: mode.value,
+        LydosDeviceProperties.ON: True,
+        LydosDeviceProperties.TEMP: 48,
+        LydosDeviceProperties.REQ_TEMP: 55,
+    }
+    api.async_get_bus_errors.return_value = []
+    device = device_class(
+        api,
+        {
+            **entry.data[CONF_DEVICE],
+            DeviceAttribute.SYS: SystemType.VELIS.value,
+            DeviceAttribute.SN: "lydos-1",
+            VelisDeviceAttribute.WHE_TYPE: whe_type.value,
+        },
+    )
+    _mock_client(
+        monkeypatch,
+        SimpleNamespace(
+            async_connect=AsyncMock(return_value=True),
+            async_hello=AsyncMock(return_value=device),
+        ),
+    )
+    entry.add_to_hass(hass)
+    return entry, api
+
+
+@pytest.mark.parametrize("whe_type", [WheType.LydosHybrid, WheType.Lydos])
+async def test_lydos_current_temperature_sensor(
+    hass, enable_custom_integrations, monkeypatch, whe_type
+):
+    entry, _ = _mock_lydos(hass, monkeypatch, whe_type=whe_type)
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    sensor = hass.states.get("sensor.test_boiler_ariston_current_temperature")
+    assert sensor is not None
+    assert sensor.state == "48"
+    assert sensor.attributes[ATTR_DEVICE_CLASS] == SensorDeviceClass.TEMPERATURE
+    assert sensor.attributes[ATTR_STATE_CLASS] == SensorStateClass.MEASUREMENT
+    assert sensor.attributes[ATTR_UNIT_OF_MEASUREMENT] == UnitOfTemperature.CELSIUS
+
+
 @pytest.mark.parametrize(
     "fail_at_startup", [True, False], ids=["startup", "polling"]
 )
@@ -230,19 +324,10 @@ async def test_lydos_energy_http_500_does_not_interrupt_water_heater(
     hass, enable_custom_integrations, monkeypatch, fail_at_startup
 ):
     """Load the real platforms and recover energy data after a cloud failure."""
-    entry = _entry(**{ENERGY_SCAN_INTERVAL: 1})
-    api = MagicMock(spec=AristonAPI)
+    entry, api = _mock_lydos(hass, monkeypatch, **{ENERGY_SCAN_INTERVAL: 1})
     api.async_get_features_for_device.return_value = {
         DeviceFeatures.HAS_METERING: True
     }
-    api.async_get_velis_plant_settings.return_value = {}
-    api.async_get_velis_plant_data.return_value = {
-        LydosDeviceProperties.MODE: LydosPlantMode.GREEN.value,
-        LydosDeviceProperties.ON: True,
-        LydosDeviceProperties.TEMP: 48,
-        LydosDeviceProperties.REQ_TEMP: 55,
-    }
-    api.async_get_bus_errors.return_value = []
     consumption = [
         {
             "k": ConsumptionType.DOMESTIC_HOT_WATER_HEATING_PUMP_ELECTRICITY.value,
@@ -250,27 +335,14 @@ async def test_lydos_energy_http_500_does_not_interrupt_water_heater(
             "v": [0.5, 1.25],
         }
     ]
+    # Fewer than 24 hourly buckets: the daily sensor sums the whole series.
+    expected = "1.75"
     energy_failure = ConnectionException(500)
     api.async_get_consumptions_sequences.side_effect = (
         [energy_failure, consumption]
         if fail_at_startup
         else [consumption, energy_failure, consumption]
     )
-
-    device = AristonLydosHybridDevice(
-        api,
-        {
-            **entry.data[CONF_DEVICE],
-            DeviceAttribute.SYS: SystemType.VELIS.value,
-            DeviceAttribute.SN: "lydos-1",
-            VelisDeviceAttribute.WHE_TYPE: WheType.LydosHybrid.value,
-        },
-    )
-    client = MagicMock()
-    client.async_connect = AsyncMock(return_value=True)
-    client.async_hello = AsyncMock(return_value=device)
-    _mock_client(monkeypatch, client)
-    entry.add_to_hass(hass)
 
     await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
@@ -288,7 +360,7 @@ async def test_lydos_energy_http_500_does_not_interrupt_water_heater(
         assert not coordinators[ENERGY_COORDINATOR].last_update_success
         assert hass.states.get(energy_id) is None
     else:
-        assert hass.states.get(energy_id).state == "1.25"
+        assert hass.states.get(energy_id).state == expected
         async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=61))
         await hass.async_block_till_done()
         assert not coordinators[ENERGY_COORDINATOR].last_update_success
@@ -303,8 +375,93 @@ async def test_lydos_energy_http_500_does_not_interrupt_water_heater(
     await hass.async_block_till_done()
 
     assert coordinators[ENERGY_COORDINATOR].last_update_success
-    assert hass.states.get(energy_id).state == "1.25"
+    assert hass.states.get(energy_id).state == expected
     assert hass.states.get(heater_id).state == heater.state
+
+
+async def test_velis_recovers_after_state_poll_http_500(
+    hass, enable_custom_integrations, monkeypatch, caplog
+):
+    entry, api = _mock_lydos(hass, monkeypatch)
+    fetch_state = api.async_get_velis_plant_data
+    initial_state = fetch_state.return_value
+    recovered_state = {**initial_state, LydosDeviceProperties.TEMP: 51}
+    fetch_state.side_effect = [
+        initial_state,
+        ConnectionException(500),
+        ConnectionException(500),
+        recovered_state,
+    ]
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    heater_id = "water_heater.test_boiler"
+    assert hass.states.get(heater_id).attributes[ATTR_CURRENT_TEMPERATURE] == 48
+    coordinators = hass.data[DOMAIN][entry.unique_id]
+    primary = coordinators[COORDINATOR]
+    poll_interval = timedelta(seconds=DEFAULT_SCAN_INTERVAL_SECONDS + 1)
+    caplog.clear()
+
+    for expected_calls in (2, 3):
+        async_fire_time_changed(hass, dt_util.utcnow() + poll_interval)
+        await hass.async_block_till_done()
+        assert fetch_state.await_count == expected_calls
+        assert hass.states.get(heater_id).state == STATE_UNAVAILABLE
+        assert primary.device.data == initial_state
+        assert coordinators[BUS_ERRORS_COORDINATOR].last_update_success
+        assert entry.state is ConfigEntryState.LOADED
+
+    async_fire_time_changed(hass, dt_util.utcnow() + poll_interval)
+    await hass.async_block_till_done()
+    assert fetch_state.await_count == 4
+    assert hass.states.get(heater_id).state != STATE_UNAVAILABLE
+    assert hass.states.get(heater_id).attributes[ATTR_CURRENT_TEMPERATURE] == 51
+    assert primary.device.data == recovered_state
+
+    failures = [
+        record
+        for record in caplog.records
+        if record.name == "custom_components.ariston.coordinator"
+        and record.levelno >= logging.ERROR
+    ]
+    assert len(failures) == 1
+    failure = failures[0]
+    assert failure.getMessage().startswith("Error fetching")
+    assert "Ariston cloud returned HTTP 500" in failure.getMessage()
+    assert failure.exc_info is None
+
+
+async def test_velis_retries_setup_after_first_state_poll_http_500(
+    hass, enable_custom_integrations, monkeypatch, caplog
+):
+    entry, api = _mock_lydos(hass, monkeypatch)
+    fetch_state = api.async_get_velis_plant_data
+    fetch_state.side_effect = [ConnectionException(500), fetch_state.return_value]
+    caplog.set_level(logging.INFO, logger="homeassistant.config_entries")
+
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert entry.reason == "Ariston cloud returned HTTP 500"
+    heater_id = "water_heater.test_boiler"
+    assert hass.states.get(heater_id) is None
+    assert any(
+        record.name == "homeassistant.config_entries"
+        and "Ariston cloud returned HTTP 500" in record.getMessage()
+        and "Retrying in" in record.getMessage()
+        for record in caplog.records
+    )
+    assert not any(
+        record.name
+        in ("custom_components.ariston", "custom_components.ariston.coordinator")
+        and record.levelno >= logging.ERROR
+        for record in caplog.records
+    )
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=6))
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.state is ConfigEntryState.LOADED
+    assert hass.states.get(heater_id).attributes[ATTR_CURRENT_TEMPERATURE] == 48
+    assert fetch_state.await_count == 2
 
 
 async def test_galevo_thermostat_recovers_after_menu_http_429(
@@ -400,7 +557,7 @@ async def test_galevo_thermostat_recovers_after_menu_http_429(
     assert thermostat.attributes[ATTR_CURRENT_TEMPERATURE] == 20
 
 
-async def test_primary_refresh_failure_still_blocks_setup(hass, monkeypatch):
+async def test_primary_refresh_failure_still_blocks_setup(hass, monkeypatch, caplog):
     device = _mock_device()
     device.async_update_state.side_effect = RuntimeError("primary endpoint failed")
     client = MagicMock()
@@ -419,6 +576,7 @@ async def test_primary_refresh_failure_still_blocks_setup(hass, monkeypatch):
         await async_setup_entry(hass, entry)
 
     forward_platforms.assert_not_awaited()
+    assert "Unexpected error fetching" in caplog.text
 
 
 async def test_bus_errors_auth_failure_starts_reauth(hass, monkeypatch):
@@ -515,11 +673,12 @@ async def test_setup_returns_false_when_device_is_not_found(hass, monkeypatch):
     client.async_hello.assert_awaited_once()
 
 
-def test_set_item_by_id_schema_accepts_valid_payload():
+@pytest.mark.parametrize("zone", [0, 1])
+def test_set_item_by_id_schema_accepts_valid_payload(zone):
     payload = {
         ATTR_DEVICE_ID: "device-1",
         ATTR_ITEM_ID: "comfort_temp",
-        ATTR_ZONE: 1,
+        ATTR_ZONE: zone,
         ATTR_VALUE: 20,
     }
 
@@ -532,13 +691,98 @@ def test_set_item_by_id_schema_accepts_valid_payload():
 @pytest.mark.parametrize(
     "invalid_payload",
     [
-        {ATTR_DEVICE_ID: "device-1", ATTR_ITEM_ID: "item", ATTR_ZONE: 0, ATTR_VALUE: 1},
+        {ATTR_DEVICE_ID: "device-1", ATTR_ITEM_ID: "item", ATTR_ZONE: -1, ATTR_VALUE: 1},
         {ATTR_DEVICE_ID: "device-1", ATTR_ITEM_ID: "item", ATTR_ZONE: 1},
     ],
 )
 def test_set_item_by_id_schema_rejects_invalid_payload(invalid_payload):
     with pytest.raises(vol.Invalid):
         SET_ITEM_BY_ID_SCHEMA(invalid_payload)
+
+
+@pytest.mark.parametrize(
+    ("item_id", "setter_name", "old_value", "raw_value"),
+    [
+        ("DhwTemp", "async_set_water_heater_temperature", 55, 60),
+        ("DhwMode", "async_set_water_heater_operation_mode", "BOOST", 2),
+    ],
+)
+async def test_set_item_by_id_supersedes_pending_water_heater_write(
+    hass, monkeypatch, item_id, setter_name, old_value, raw_value
+):
+    """Wait for an older retry before applying a device property from the service."""
+    device = _mock_device(system_type=SystemType.GALEVO)
+    device.water_heater_target_temperature = 50
+    device.water_heater_current_mode_text = "MANUAL"
+    setter = AsyncMock()
+    setattr(device, setter_name, setter)
+    _mock_client(
+        monkeypatch,
+        MagicMock(
+            async_connect=AsyncMock(return_value=True),
+            async_hello=AsyncMock(return_value=device),
+        ),
+    )
+    monkeypatch.setattr(hass.config_entries, "async_forward_entry_setups", AsyncMock())
+    entry = _entry()
+    entry.add_to_hass(hass)
+    entry._async_set_state(hass, ConfigEntryState.SETUP_IN_PROGRESS, None)
+    assert await async_setup_entry(hass, entry)
+    coordinator = hass.data[DOMAIN][entry.unique_id][COORDINATOR]
+    coordinator.async_request_refresh = AsyncMock()
+    entity = AristonWaterHeater(coordinator, ARISTON_WATER_HEATER_TYPES[0])
+    entity.async_write_ha_state = MagicMock()
+    if item_id == "DhwTemp":
+        await entity.async_set_temperature(**{ATTR_TEMPERATURE: old_value})
+    else:
+        await entity.async_set_operation_mode(old_value)
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    applied = []
+
+    async def retry(value):
+        started.set()
+        await release.wait()
+        applied.append(value)
+
+    async def raw_write(item_id, value, zone):
+        applied.append(value)
+
+    setter.side_effect = retry
+    device.async_set_item_by_id.side_effect = raw_write
+    registered_device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, "serial-1")},
+    )
+    poll = asyncio.create_task(coordinator.async_refresh())
+    try:
+        async with asyncio.timeout(1):
+            await started.wait()
+        service = asyncio.create_task(
+            hass.services.async_call(
+                DOMAIN,
+                SERVICE_SET_ITEM_BY_ID,
+                {
+                    ATTR_DEVICE_ID: registered_device.id,
+                    ATTR_ITEM_ID: item_id,
+                    ATTR_ZONE: 0,
+                    ATTR_VALUE: raw_value,
+                },
+                blocking=True,
+            )
+        )
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+        await poll
+    await service
+    assert applied == [old_value, raw_value]
+    device.async_set_item_by_id.assert_awaited_once_with(item_id, float(raw_value), 0)
+
+    await coordinator.async_refresh()
+
+    assert setter.await_count == 2  # The initial command and the in-flight retry.
 
 
 async def test_unload_keeps_entry_data_when_platform_unload_fails(hass, monkeypatch):
