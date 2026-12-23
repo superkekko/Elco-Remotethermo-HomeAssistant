@@ -233,6 +233,13 @@ class EnergyDataUpdateCoordinator(DeviceDataUpdateCoordinator):
 
     def provides(self, description) -> bool:
         """Create the sensor only if the cloud returns that consumption type."""
+        if (
+            getattr(self.device, "system_type", None) == SystemType.GALEVO
+            and getattr(description, "name", None) in LEGACY_SENSOR_NAMES
+        ):
+            # Replaced on GALEVO by the sensors of this module (the generic
+            # ones from const.py stay available for the other system types).
+            return False
         names = getattr(description, "lifetime_names", None)
         if names is not None:
             if not getattr(self.device, "consumptions_sequences", None):

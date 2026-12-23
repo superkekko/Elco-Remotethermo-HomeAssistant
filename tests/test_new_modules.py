@@ -93,6 +93,22 @@ async def test_provides_follows_cloud_series(hass):
     assert coord.provides(SimpleNamespace())
 
 
+async def test_provides_hides_generic_sensors_on_galevo(hass):
+    from custom_components.ariston.const import ARISTON_SENSOR_TYPES
+
+    generic = next(
+        d
+        for d in ARISTON_SENSOR_TYPES
+        if d.name == f"{NAME} central heating gas consumption"
+    )
+    coord, device = _energy(hass)
+    device.system_type = SystemType.VELIS
+    assert coord.provides(generic)
+    # On GALEVO the sensors of this module replace the generic ones.
+    device.system_type = SystemType.GALEVO
+    assert not coord.provides(generic)
+
+
 async def test_sensor_getters(hass):
     coord, _ = _energy(hass)
     entity = SimpleNamespace(coordinator=coord)
@@ -352,10 +368,15 @@ async def test_legacy_cleanup(hass):
     menu = add("number", f"gw-{NAME} PV DHW setpoint delta")
     keep = add("sensor", "gw-something else")
 
+    # Other system types keep the generic consumption sensors; only the
+    # replaced menu entities are removed.
     _remove_legacy_consumption_sensors(hass, entry, "gw", False)
-    assert registry.async_get(old) is None and registry.async_get(menu) is None
-    assert registry.async_get(pump) is not None and registry.async_get(keep)
+    assert registry.async_get(menu) is None and registry.async_get(keep)
+    assert registry.async_get(old) is not None
+    assert registry.async_get(pump) is not None
+    # On GALEVO the generic sensors are replaced by consumption.py.
     _remove_legacy_consumption_sensors(hass, entry, "gw", True)
+    assert registry.async_get(old) is None
     assert registry.async_get(pump) is None
 
 

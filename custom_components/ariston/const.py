@@ -6,9 +6,10 @@ import sys
 from typing import Any, Final
 
 from ariston.const import (
-    ConsumptionType,
     ARISTON_BUS_ERRORS,
     ConsumptionProperties,
+    ConsumptionTimeInterval,
+    ConsumptionType,
     CustomDeviceFeatures,
     DeviceAttribute,
     DeviceFeatures,
@@ -18,6 +19,7 @@ from ariston.const import (
     EvoOneDeviceProperties,
     MedDeviceSettings,
     MenuItemNames,
+    NuosSplitHpState,
     NuosSplitProperties,
     SeDeviceSettings,
     SlpDeviceSettings,
@@ -26,7 +28,10 @@ from ariston.const import (
     VelisDeviceProperties,
     WheType,
 )
-from homeassistant.components.binary_sensor import BinarySensorEntityDescription
+from homeassistant.components.binary_sensor import (
+    BinarySensorDeviceClass,
+    BinarySensorEntityDescription,
+)
 from homeassistant.components.climate import ClimateEntityDescription
 from homeassistant.components.number import NumberEntityDescription, NumberMode
 from homeassistant.components.select import SelectEntityDescription
@@ -36,7 +41,7 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.components.switch import SwitchEntityDescription
-from homeassistant.const import UnitOfEnergy, UnitOfTemperature, UnitOfTime
+from homeassistant.const import UnitOfEnergy, UnitOfPower, UnitOfTemperature, UnitOfTime
 from homeassistant.helpers.entity import EntityCategory, EntityDescription
 
 try:
@@ -49,6 +54,8 @@ except ImportError:
 
 import datetime as dt
 
+from .energy import period_last_reset, period_total
+
 DOMAIN: Final[str] = "ariston"
 NAME: Final[str] = "Ariston"
 COORDINATOR: Final[str] = "coordinator"
@@ -59,6 +66,8 @@ EXTRA_COORDINATOR: Final[str] = "extra_coordinator"
 BUS_ERRORS_SCAN_INTERVAL: Final[str] = "bus_errors_scan_interval"
 API_URL_SETTING: Final[str] = "api_url_setting"
 API_USER_AGENT: Final[str] = "api_user_agent"
+
+RATED_POWER_W: Final[str] = "rated_power_w"
 
 DEFAULT_SCAN_INTERVAL_SECONDS: Final[int] = 180
 DEFAULT_ENERGY_SCAN_INTERVAL_MINUTES: Final[int] = 60
@@ -81,16 +90,67 @@ ATTR_ECONOMY_TEMP: Final[str] = "economy_temp"
 ATTR_HOLIDAY: Final[str] = "holiday"
 ATTR_ZONE: Final[str] = "zone_number"
 ATTR_ERRORS: Final[str] = "errors"
+ATTR_RAW_HP_STATE: Final[str] = "raw_hp_state"
 
 EXTRA_STATE_ATTRIBUTE: Final[str] = "Attribute"
 EXTRA_STATE_DEVICE_METHOD: Final[str] = "DeviceMethod"
 DEVICE_FEATURE_ZONE_HEAT_REQUEST: Final[str] = "ZoneHeatRequest"
 DEVICE_FEATURE_DHW_FLAME: Final[str] = "DhwFlame"
+DEVICE_FEATURE_HP_HEATING: Final[str] = "HpHeating"
 
 
 def _get_ch_heat_request(entity: Any) -> bool:
     """Return whether a central-heating zone is actively requesting heat."""
     return bool(entity.device.get_zone_heat_request_value(entity.zone))
+
+
+def _get_estimated_power(entity: Any) -> int | None:
+    """Estimate the instantaneous power of a resistive water heater.
+
+    The rated power while heating, 0 while idle. None when no rated power is
+    configured or the heating state is unknown, so the sensor reports unknown
+    instead of a misleading 0 W.
+    """
+    rated_power_w = entity.coordinator.rated_power_w
+    is_heating = entity.device.is_heating
+    if rated_power_w is None or is_heating is None:
+        return None
+    return rated_power_w if is_heating else 0
+
+
+def _get_dhw_current_temperature(entity: Any) -> float | None:
+    """Return the measured DHW temperature, never the target as a substitute.
+
+    The GALEVO getter falls back to the target temperature when the device has
+    no usable storage temperature reading, so that case must report no value.
+    """
+    device = entity.device
+    if device.system_type == SystemType.GALEVO and not device.custom_features.get(
+        DeviceProperties.DHW_STORAGE_TEMPERATURE
+    ):
+        return None
+
+    return device.water_heater_current_temperature
+
+
+def _get_hp_state(entity: Any) -> str | None:
+    """Return the NuosSplit heat pump state as a lowercase enum option."""
+    text = entity.device.hp_state_text
+    return text.lower() if text is not None else None
+
+
+def _get_hp_heating(entity: Any) -> bool | None:
+    """Return whether the NuosSplit heat pump is heating.
+
+    Anti-legionella and antifreeze cycles report None: the API does not say
+    whether the heat pump or the electric element runs during them.
+    """
+    match entity.device.hp_state_text:
+        case NuosSplitHpState.HEATING.name:
+            return True
+        case NuosSplitHpState.IDLE.name | NuosSplitHpState.LOCKOUT.name:
+            return False
+    return None
 
 
 def _get_dhw_flame(entity: Any) -> bool:
@@ -109,6 +169,7 @@ class AristonBaseEntityDescription(EntityDescription):
     """An abstract class that describes Ariston entites."""
 
     device_features: list[str] | None = None
+    device_features_any: list[str] | None = None
     coordinator: str = COORDINATOR
     extra_states: list[dict[str, Any]] | None = None
     system_types: list[SystemType] | None = None
@@ -141,7 +202,7 @@ class AristonBinarySensorEntityDescription(
 ):
     """A class that describes binary sensor entities."""
 
-    get_is_on: Callable[[Any], bool]
+    get_is_on: Callable[[Any], bool | None]
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -176,6 +237,9 @@ class AristonSensorEntityDescription(
     get_native_unit_of_measurement: Callable[[Any], str] | None = None
     get_last_reset: Callable[[Any], dt.datetime] | None = None
     get_native_value: Callable[[Any], Any]
+    # Set on the daily consumption sensors: today's total of this cloud
+    # sequence, reset at local midnight (see AristonDailyConsumptionSensor).
+    daily_consumption_type: ConsumptionType | None = None
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -473,6 +537,117 @@ ARISTON_SENSOR_TYPES: list[AristonSensorEntityDescription] = [
         ),
     ),
     AristonSensorEntityDescription(
+        key="Electricity consumption for heating last month",
+        name=f"{NAME} electricity consumption for heating last month",
+        icon="mdi:cash",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_features=[DeviceFeatures.HAS_METERING],
+        coordinator=ENERGY_COORDINATOR,
+        get_native_value=lambda entity: entity.device.electricity_consumption_for_heating_last_month,
+        system_types=[SystemType.GALEVO],
+    ),
+    AristonSensorEntityDescription(
+        key="Electricity consumption for cooling last month",
+        name=f"{NAME} electricity consumption for cooling last month",
+        icon="mdi:cash",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_features=[DeviceFeatures.HAS_METERING, DeviceAttribute.HPMP_SYS],
+        coordinator=ENERGY_COORDINATOR,
+        get_native_value=lambda entity: entity.device.electricity_consumption_for_cooling_last_month,
+        system_types=[SystemType.GALEVO],
+    ),
+    AristonSensorEntityDescription(
+        key="Gas consumption for water last month",
+        name=f"{NAME} gas consumption for water last month",
+        icon="mdi:cash",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_features=[DeviceFeatures.HAS_METERING, CustomDeviceFeatures.HAS_DHW],
+        coordinator=ENERGY_COORDINATOR,
+        get_native_value=lambda entity: entity.device.gas_consumption_for_water_last_month,
+        system_types=[SystemType.GALEVO],
+    ),
+    AristonSensorEntityDescription(
+        key="Electricity consumption for water last month",
+        name=f"{NAME} electricity consumption for water last month",
+        icon="mdi:cash",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_features=[DeviceFeatures.HAS_METERING, CustomDeviceFeatures.HAS_DHW],
+        coordinator=ENERGY_COORDINATOR,
+        get_native_value=lambda entity: entity.device.electricity_consumption_for_water_last_month,
+        system_types=[SystemType.GALEVO],
+    ),
+    AristonSensorEntityDescription(
+        key="Central heating total energy consumption",
+        name=f"{NAME} central heating total energy consumption",
+        icon="mdi:cash",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        state_class=SensorStateClass.TOTAL,
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_features=[
+            DeviceFeatures.HAS_METERING,
+            ConsumptionType.CENTRAL_HEATING_TOTAL_ENERGY.name,
+        ],
+        coordinator=ENERGY_COORDINATOR,
+        daily_consumption_type=ConsumptionType.CENTRAL_HEATING_TOTAL_ENERGY,
+        get_native_value=lambda entity: period_total(
+            entity.device,
+            ConsumptionType.CENTRAL_HEATING_TOTAL_ENERGY,
+            ConsumptionTimeInterval.LAST_DAY,
+        ),
+        get_last_reset=lambda entity: period_last_reset(ConsumptionTimeInterval.LAST_DAY),
+    ),
+    AristonSensorEntityDescription(
+        key="Domestic hot water total energy consumption",
+        name=f"{NAME} domestic hot water total energy consumption",
+        icon="mdi:cash",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        state_class=SensorStateClass.TOTAL,
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_features=[
+            DeviceFeatures.HAS_METERING,
+            ConsumptionType.DOMESTIC_HOT_WATER_TOTAL_ENERGY.name,
+        ],
+        coordinator=ENERGY_COORDINATOR,
+        daily_consumption_type=ConsumptionType.DOMESTIC_HOT_WATER_TOTAL_ENERGY,
+        get_native_value=lambda entity: period_total(
+            entity.device,
+            ConsumptionType.DOMESTIC_HOT_WATER_TOTAL_ENERGY,
+            ConsumptionTimeInterval.LAST_DAY,
+        ),
+        get_last_reset=lambda entity: period_last_reset(ConsumptionTimeInterval.LAST_DAY),
+    ),
+    AristonSensorEntityDescription(
+        key="Central heating gas consumption",
+        name=f"{NAME} central heating gas consumption",
+        icon="mdi:cash",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        state_class=SensorStateClass.TOTAL,
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_features=[
+            DeviceFeatures.HAS_METERING,
+            ConsumptionType.CENTRAL_HEATING_GAS.name,
+        ],
+        coordinator=ENERGY_COORDINATOR,
+        daily_consumption_type=ConsumptionType.CENTRAL_HEATING_GAS,
+        get_native_value=lambda entity: period_total(
+            entity.device,
+            ConsumptionType.CENTRAL_HEATING_GAS,
+            ConsumptionTimeInterval.LAST_DAY,
+        ),
+        get_last_reset=lambda entity: period_last_reset(ConsumptionTimeInterval.LAST_DAY),
+    ),
+    AristonSensorEntityDescription(
         key="Domestic hot water heating pump electricity consumption",
         name=f"{NAME} domestic hot water heating pump electricity consumption",
         icon="mdi:cash",
@@ -486,8 +661,13 @@ ARISTON_SENSOR_TYPES: list[AristonSensorEntityDescription] = [
         ],
         system_types=[SystemType.VELIS],
         coordinator=ENERGY_COORDINATOR,
-        get_native_value=lambda entity: entity.device.domestic_hot_water_heating_pump_electricity_consumption,
-        get_last_reset=lambda entity: entity.device.consumption_sequence_last_changed_utc,
+        daily_consumption_type=ConsumptionType.DOMESTIC_HOT_WATER_HEATING_PUMP_ELECTRICITY,
+        get_native_value=lambda entity: period_total(
+            entity.device,
+            ConsumptionType.DOMESTIC_HOT_WATER_HEATING_PUMP_ELECTRICITY,
+            ConsumptionTimeInterval.LAST_DAY,
+        ),
+        get_last_reset=lambda entity: period_last_reset(ConsumptionTimeInterval.LAST_DAY),
     ),
     AristonSensorEntityDescription(
         key="Domestic hot water resistor electricity consumption",
@@ -503,8 +683,76 @@ ARISTON_SENSOR_TYPES: list[AristonSensorEntityDescription] = [
         ],
         system_types=[SystemType.VELIS],
         coordinator=ENERGY_COORDINATOR,
-        get_native_value=lambda entity: entity.device.domestic_hot_water_resistor_electricity_consumption,
-        get_last_reset=lambda entity: entity.device.consumption_sequence_last_changed_utc,
+        daily_consumption_type=ConsumptionType.DOMESTIC_HOT_WATER_RESISTOR_ELECTRICITY,
+        get_native_value=lambda entity: period_total(
+            entity.device,
+            ConsumptionType.DOMESTIC_HOT_WATER_RESISTOR_ELECTRICITY,
+            ConsumptionTimeInterval.LAST_DAY,
+        ),
+        get_last_reset=lambda entity: period_last_reset(ConsumptionTimeInterval.LAST_DAY),
+    ),
+    AristonSensorEntityDescription(
+        key="Domestic hot water gas consumption",
+        name=f"{NAME} domestic hot water gas consumption",
+        icon="mdi:cash",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        state_class=SensorStateClass.TOTAL,
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_features=[
+            DeviceFeatures.HAS_METERING,
+            ConsumptionType.DOMESTIC_HOT_WATER_GAS.name,
+        ],
+        coordinator=ENERGY_COORDINATOR,
+        daily_consumption_type=ConsumptionType.DOMESTIC_HOT_WATER_GAS,
+        get_native_value=lambda entity: period_total(
+            entity.device,
+            ConsumptionType.DOMESTIC_HOT_WATER_GAS,
+            ConsumptionTimeInterval.LAST_DAY,
+        ),
+        get_last_reset=lambda entity: period_last_reset(ConsumptionTimeInterval.LAST_DAY),
+    ),
+    AristonSensorEntityDescription(
+        key="Central heating electricity consumption",
+        name=f"{NAME} central heating electricity consumption",
+        icon="mdi:cash",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        state_class=SensorStateClass.TOTAL,
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_features=[
+            DeviceFeatures.HAS_METERING,
+            ConsumptionType.CENTRAL_HEATING_ELECTRICITY.name,
+        ],
+        coordinator=ENERGY_COORDINATOR,
+        daily_consumption_type=ConsumptionType.CENTRAL_HEATING_ELECTRICITY,
+        get_native_value=lambda entity: period_total(
+            entity.device,
+            ConsumptionType.CENTRAL_HEATING_ELECTRICITY,
+            ConsumptionTimeInterval.LAST_DAY,
+        ),
+        get_last_reset=lambda entity: period_last_reset(ConsumptionTimeInterval.LAST_DAY),
+    ),
+    AristonSensorEntityDescription(
+        key="Domestic hot water electricity consumption",
+        name=f"{NAME} domestic hot water electricity consumption",
+        icon="mdi:cash",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        state_class=SensorStateClass.TOTAL,
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        device_features=[
+            DeviceFeatures.HAS_METERING,
+            ConsumptionType.DOMESTIC_HOT_WATER_ELECTRICITY.name,
+        ],
+        coordinator=ENERGY_COORDINATOR,
+        daily_consumption_type=ConsumptionType.DOMESTIC_HOT_WATER_ELECTRICITY,
+        get_native_value=lambda entity: period_total(
+            entity.device,
+            ConsumptionType.DOMESTIC_HOT_WATER_ELECTRICITY,
+            ConsumptionTimeInterval.LAST_DAY,
+        ),
+        get_last_reset=lambda entity: period_last_reset(ConsumptionTimeInterval.LAST_DAY),
     ),
     AristonSensorEntityDescription(
         key=EvoDeviceProperties.RM_TM,
@@ -529,6 +777,23 @@ ARISTON_SENSOR_TYPES: list[AristonSensorEntityDescription] = [
         state_class=SensorStateClass.MEASUREMENT,
         get_native_value=lambda entity: entity.device.water_heater_heating_rate,
         native_unit_of_measurement="",
+        system_types=[SystemType.VELIS],
+        whe_types=[WheType.NuosSplit],
+    ),
+    AristonSensorEntityDescription(
+        key=NuosSplitProperties.HP_STATE,
+        name=f"{NAME} heat pump state",
+        icon="mdi:heat-pump-outline",
+        device_class=SensorDeviceClass.ENUM,
+        options=[state.name.lower() for state in NuosSplitHpState],
+        entity_category=EntityCategory.DIAGNOSTIC,
+        get_native_value=_get_hp_state,
+        extra_states=[
+            {
+                EXTRA_STATE_ATTRIBUTE: ATTR_RAW_HP_STATE,
+                EXTRA_STATE_DEVICE_METHOD: lambda entity: entity.device.hp_state_value,
+            }
+        ],
         system_types=[SystemType.VELIS],
         whe_types=[WheType.NuosSplit],
     ),
@@ -559,6 +824,8 @@ ARISTON_SENSOR_TYPES: list[AristonSensorEntityDescription] = [
         system_types=[SystemType.VELIS],
         whe_types=[
             WheType.Evo,
+            WheType.Lydos,
+            WheType.LydosHybrid,
         ],
     ),
     AristonSensorEntityDescription(
@@ -595,6 +862,51 @@ ARISTON_SENSOR_TYPES: list[AristonSensorEntityDescription] = [
         system_types=[SystemType.VELIS],
         whe_types=[WheType.NuosSplit],
     ),
+    AristonSensorEntityDescription(
+        key="Instantaneous power",
+        name=f"{NAME} instantaneous power",
+        icon="mdi:lightning-bolt",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        coordinator=COORDINATOR,
+        system_types=[SystemType.VELIS],
+        whe_types=[
+            WheType.Evo,
+            WheType.Evo2,
+            # Resistive heaters with a single heating power only, so that
+            # rated power x heating state holds. Excluded on purpose:
+            # hybrid heat pump models (LydosHybrid), whose power modulates,
+            # and Lux2, whose POWER mode heats with more power than normal
+            # mode, so one rating is wrong in at least one of the two.
+            WheType.Lydos,
+            WheType.Lux,
+            WheType.Andris2,
+        ],
+        get_native_value=_get_estimated_power,
+    ),
+    AristonSensorEntityDescription(
+        key=DeviceProperties.DHW_STORAGE_TEMPERATURE,
+        name=f"{NAME} DHW current temperature",
+        icon="mdi:thermometer-water",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=SensorStateClass.MEASUREMENT,
+        get_native_value=_get_dhw_current_temperature,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        device_features=[CustomDeviceFeatures.HAS_DHW],
+        system_types=[SystemType.GALEVO, SystemType.BSB],
+    ),
+    AristonSensorEntityDescription(
+        key=DeviceProperties.DHW_TEMP,
+        name=f"{NAME} DHW target temperature",
+        icon="mdi:thermometer-chevron-up",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        state_class=SensorStateClass.MEASUREMENT,
+        get_native_value=lambda entity: entity.device.water_heater_target_temperature,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        device_features=[CustomDeviceFeatures.HAS_DHW],
+        system_types=[SystemType.GALEVO, SystemType.BSB],
+    ),
 ]
 
 ARISTON_BINARY_SENSOR_TYPES: list[AristonBinarySensorEntityDescription] = [
@@ -629,7 +941,7 @@ ARISTON_BINARY_SENSOR_TYPES: list[AristonBinarySensorEntityDescription] = [
         name=f"{NAME} is heating pump on",
         icon="mdi:heat-pump-outline",
         get_is_on=lambda entity: entity.device.is_heating_pump_on_value,
-        device_features=[DeviceFeatures.HYBRID_SYS],
+        device_features_any=[DeviceFeatures.HYBRID_SYS, DeviceFeatures.HP_SYS],
         system_types=[SystemType.GALEVO],
     ),
     AristonBinarySensorEntityDescription(
@@ -665,6 +977,15 @@ ARISTON_BINARY_SENSOR_TYPES: list[AristonBinarySensorEntityDescription] = [
             }
         ],
         get_is_on=lambda entity: entity.device.holiday_active,
+        system_types=[SystemType.VELIS],
+        whe_types=[WheType.NuosSplit],
+    ),
+    AristonBinarySensorEntityDescription(
+        key=DEVICE_FEATURE_HP_HEATING,
+        name=f"{NAME} heat pump heating",
+        icon="mdi:heat-pump",
+        device_class=BinarySensorDeviceClass.RUNNING,
+        get_is_on=_get_hp_heating,
         system_types=[SystemType.VELIS],
         whe_types=[WheType.NuosSplit],
     ),
@@ -909,7 +1230,7 @@ ARISTON_NUMBER_TYPES: list[AristonNumberEntityDescription] = [
         native_step=1,
         get_native_value=lambda entity: entity.device.water_heater_reduced_temperature,
         set_native_value=lambda entity,
-        value: entity.device.async_set_water_heater_reduced_temperature(value),
+        value: entity.coordinator.async_set_water_heater_reduced_temperature(value),
         system_types=[SystemType.VELIS],
         whe_types=[WheType.NuosSplit],
     ),
@@ -1061,5 +1382,16 @@ ARISTON_SELECT_TYPES: list[AristonSelectEntityDescription] = [
         option: entity.device.async_set_water_heater_operation_mode(option),
         system_types=[SystemType.VELIS],
         whe_types=[WheType.Evo],
+    ),
+    AristonSelectEntityDescription(
+        key=NuosSplitProperties.MODE,
+        name=f"{NAME} plant mode",
+        icon="mdi:calendar-clock",
+        get_current_option=lambda entity: entity.device.water_heater_plant_mode_text,
+        get_options=lambda entity: entity.device.water_heater_plant_mode_texts,
+        select_option=lambda entity,
+        option: entity.device.async_set_water_heater_plant_mode(option),
+        system_types=[SystemType.VELIS],
+        whe_types=[WheType.NuosSplit],
     ),
 ]
